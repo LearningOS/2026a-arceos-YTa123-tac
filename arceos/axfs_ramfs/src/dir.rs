@@ -67,6 +67,50 @@ impl DirNode {
         children.remove(name);
         Ok(())
     }
+
+    /// Renames an entry within this directory from `src_name` to `dst_name`.
+    pub fn rename_node(&self, src_name: &str, dst_name: &str) -> VfsResult {
+        let mut children = self.children.write();
+        let node = children.remove(src_name).ok_or(VfsError::NotFound)?;
+        children.insert(dst_name.into(), node);
+        Ok(())
+    }
+
+    /// Navigate from this directory to the directory at the given path.
+    fn navigate_to(&self, path: &str) -> VfsResult<VfsNodeRef> {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() || path == "." {
+            return self
+                .this
+                .upgrade()
+                .map(|arc| arc as VfsNodeRef)
+                .ok_or(VfsError::NotFound);
+        }
+        let (name, rest) = split_path(path);
+        let node = match name {
+            "" | "." => self
+                .this
+                .upgrade()
+                .map(|arc| arc as VfsNodeRef)
+                .ok_or(VfsError::NotFound)?,
+            ".." => self.parent().ok_or(VfsError::NotFound)?,
+            _ => self
+                .children
+                .read()
+                .get(name)
+                .cloned()
+                .ok_or(VfsError::NotFound)?,
+        };
+        if let Some(rest) = rest {
+            let dir = node
+                .as_any()
+                .downcast_ref::<DirNode>()
+                .ok_or(VfsError::NotADirectory)?;
+            dir.navigate_to(rest)
+        } else {
+            Ok(node)
+        }
+    }
 }
 
 impl VfsNodeOps for DirNode {
@@ -165,6 +209,29 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
+        log::debug!("rename at ramfs: {} -> {}", src_path, dst_path);
+        let (src_dir_path, src_name) = split_parent_path(src_path);
+        let (dst_dir_path, dst_name) = split_parent_path(dst_path);
+        let src_dir = self.navigate_to(src_dir_path)?;
+        let src_dir = src_dir
+            .as_any()
+            .downcast_ref::<DirNode>()
+            .ok_or(VfsError::NotADirectory)?;
+        let dst_dir = self.navigate_to(dst_dir_path)?;
+        let dst_dir = dst_dir
+            .as_any()
+            .downcast_ref::<DirNode>()
+            .ok_or(VfsError::NotADirectory)?;
+        let node = src_dir
+            .children
+            .write()
+            .remove(src_name)
+            .ok_or(VfsError::NotFound)?;
+        dst_dir.children.write().insert(dst_name.into(), node);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 
@@ -173,4 +240,13 @@ fn split_path(path: &str) -> (&str, Option<&str>) {
     trimmed_path.find('/').map_or((trimmed_path, None), |n| {
         (&trimmed_path[..n], Some(&trimmed_path[n + 1..]))
     })
+}
+
+/// Split a path into `(parent_directory_path, filename)`.
+fn split_parent_path(path: &str) -> (&str, &str) {
+    let trimmed = path.trim_start_matches('/');
+    match trimmed.rfind('/') {
+        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+        None => ("", trimmed),
+    }
 }

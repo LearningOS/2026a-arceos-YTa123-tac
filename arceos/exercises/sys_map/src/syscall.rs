@@ -8,6 +8,7 @@ use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -140,7 +141,39 @@ fn sys_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        let prot = MmapProt::from_bits(prot).ok_or(LinuxError::EINVAL)?;
+        let mapping_flags: MappingFlags = prot.into();
+
+        let file = api::get_file_like(fd)?;
+        let mut data = alloc::vec![0u8; length];
+        file.read(&mut data)?;
+
+        let size = (length + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+        if size == 0 {
+            return Ok(0);
+        }
+
+        let aspace = current().task_ext().aspace.clone();
+        let mut aspace = aspace.lock();
+        let hint = if addr.is_null() {
+            0x1000_0000usize
+        } else {
+            addr as usize
+        };
+        let hint = VirtAddr::from(hint & !(PAGE_SIZE_4K - 1));
+        let limit = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+        let start = aspace
+            .find_free_area(hint, size, limit)
+            .ok_or(LinuxError::ENOMEM)?;
+        aspace
+            .map_alloc(start, size, mapping_flags, true)
+            .map_err(|_| LinuxError::ENOMEM)?;
+        aspace
+            .write(start, &data)
+            .map_err(|_| LinuxError::EFAULT)?;
+        Ok(start.as_usize())
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
